@@ -16,11 +16,13 @@
  * - Human review of FLAGGED reviews
  * - SQS partial batch failure handling
  *
- * Required:
- * - V001 database schema
+ * Required database migrations:
+ * - V001 initial schema
  * - V002 moderation rules
  * - V004 regex correction
- * - dictionaries.json in the worker directory
+ *
+ * Required files:
+ * - dictionaries.json
  *
  * Environment variables:
  * - DB_HOST
@@ -44,19 +46,19 @@ const secrets = new SecretsManagerClient({
 
 let cachedSecret = null;
 
-/* ============================================================
-   DATABASE CONNECTION
-============================================================ */
+// ============================================================
+// DATABASE CONNECTION
+// ============================================================
 
 async function connect() {
   if (!cachedSecret) {
-    const response = await secrets.send(
+    const result = await secrets.send(
       new GetSecretValueCommand({
         SecretId: process.env.DB_SECRET_ARN
       })
     );
 
-    cachedSecret = JSON.parse(response.SecretString);
+    cachedSecret = JSON.parse(result.SecretString);
   }
 
   return mysql.createConnection({
@@ -71,15 +73,16 @@ async function connect() {
   });
 }
 
-/* ============================================================
-   SAFE SQL EXECUTION
+// ============================================================
+// SAFE SQL EXECUTION
+// ============================================================
 
-   Parameterised queries are used throughout.
-   Query names are logged on failure without exposing SQL
-   parameters, review content, or database credentials.
-============================================================ */
-
-async function runQuery(connection, operation, sql, params = []) {
+async function runQuery(
+  connection,
+  operation,
+  sql,
+  params = []
+) {
   try {
     return await connection.query(sql, params);
   } catch (error) {
@@ -94,9 +97,9 @@ async function runQuery(connection, operation, sql, params = []) {
   }
 }
 
-/* ============================================================
-   CONTENT NORMALISATION
-============================================================ */
+// ============================================================
+// CONTENT NORMALISATION
+// ============================================================
 
 function normalise(value) {
   return String(value ?? '')
@@ -110,12 +113,15 @@ function compare(value) {
 }
 
 function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return value.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    '\\$&'
+  );
 }
 
-/* ============================================================
-   DICTIONARY MODERATION
-============================================================ */
+// ============================================================
+// DICTIONARY MODERATION
+// ============================================================
 
 function dictionaryMatch(dictionaryKey, content) {
   const phrases = dictionaries[dictionaryKey];
@@ -127,14 +133,18 @@ function dictionaryMatch(dictionaryKey, content) {
   }
 
   for (const phrase of phrases) {
-    if (typeof phrase !== 'string' || !phrase.trim()) {
+    if (
+      typeof phrase !== 'string' ||
+      !phrase.trim()
+    ) {
       throw new Error(
         `Invalid dictionary entry: ${dictionaryKey}`
       );
     }
 
-    const escapedPhrase = escapeRegex(compare(phrase))
-      .replace(/\s+/g, '\\s+');
+    const escapedPhrase = escapeRegex(
+      compare(phrase)
+    ).replace(/\s+/g, '\\s+');
 
     const pattern =
       `(?<![\\p{L}\\p{N}])${escapedPhrase}(?![\\p{L}\\p{N}])`;
@@ -149,9 +159,9 @@ function dictionaryMatch(dictionaryKey, content) {
   return false;
 }
 
-/* ============================================================
-   BEHAVIOURAL MODERATION
-============================================================ */
+// ============================================================
+// BEHAVIOURAL MODERATION
+// ============================================================
 
 async function behaviouralMatch(
   ruleCode,
@@ -161,26 +171,28 @@ async function behaviouralMatch(
 ) {
   switch (ruleCode) {
 
-    /* --------------------------------------------------------
-       Multiple URLs
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Multiple URLs
+    // --------------------------------------------------------
 
     case 'SPAM_MULTIPLE_URLS': {
-      const urls = content.match(/https?:\/\/\S+/giu) || [];
+      const urls =
+        content.match(/https?:\/\/\S+/giu) || [];
+
       return urls.length >= 2;
     }
 
-    /* --------------------------------------------------------
-       Minimal content
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Minimal content
+    // --------------------------------------------------------
 
     case 'SPAM_MINIMAL_CONTENT': {
       return compare(review.review_text).length < 30;
     }
 
-    /* --------------------------------------------------------
-       Duplicate review
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Duplicate review
+    // --------------------------------------------------------
 
     case 'SPAM_DUPLICATE_REVIEW': {
       const [rows] = await runQuery(
@@ -209,12 +221,9 @@ async function behaviouralMatch(
       });
     }
 
-    /* --------------------------------------------------------
-       Submission velocity
-
-       Count previous submissions from the same user
-       within one hour before the current review.
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Submission velocity
+    // --------------------------------------------------------
 
     case 'SPAM_SUBMISSION_VELOCITY': {
       const [rows] = await runQuery(
@@ -240,12 +249,9 @@ async function behaviouralMatch(
       return Number(rows[0]?.total || 0) >= 3;
     }
 
-    /* --------------------------------------------------------
-       Repeated harassment targeting
-
-       Check previous harassment-related moderation events
-       from the same account against the same company.
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Repeated harassment targeting
+    // --------------------------------------------------------
 
     case 'HARASSMENT_REPEATED_TARGETING': {
       const [rows] = await runQuery(
@@ -283,9 +289,9 @@ async function behaviouralMatch(
   }
 }
 
-/* ============================================================
-   RULE EVALUATION
-============================================================ */
+// ============================================================
+// RULE EVALUATION
+// ============================================================
 
 async function matches(
   rule,
@@ -316,7 +322,10 @@ async function matches(
     }
 
     case 'DICTIONARY':
-      return dictionaryMatch(rule.pattern, content);
+      return dictionaryMatch(
+        rule.pattern,
+        content
+      );
 
     case 'BEHAVIOURAL':
       return behaviouralMatch(
@@ -333,18 +342,17 @@ async function matches(
   }
 }
 
-/* ============================================================
-   MODERATE A SINGLE REVIEW
-============================================================ */
+// ============================================================
+// MODERATE A SINGLE REVIEW
+// ============================================================
 
 async function moderate(connection, reviewId) {
   await connection.beginTransaction();
 
   try {
-
-    /* --------------------------------------------------------
-       Load review and lock it against concurrent moderation
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Load and lock the review
+    // --------------------------------------------------------
 
     const [reviewRows] = await runQuery(
       connection,
@@ -367,7 +375,10 @@ async function moderate(connection, reviewId) {
 
     const review = reviewRows[0];
 
-    if (!review || review.moderation_status !== 'PENDING_ANALYSIS') {
+    if (
+      !review ||
+      review.moderation_status !== 'PENDING_ANALYSIS'
+    ) {
       await connection.commit();
 
       console.log('Review skipped', {
@@ -378,9 +389,9 @@ async function moderate(connection, reviewId) {
       return;
     }
 
-    /* --------------------------------------------------------
-       Load enabled moderation rules
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Load enabled moderation rules
+    // --------------------------------------------------------
 
     const [rules] = await runQuery(
       connection,
@@ -410,19 +421,19 @@ async function moderate(connection, reviewId) {
       `${review.review_title || ''} ${review.review_text || ''}`
     );
 
-    // Privacy safeguard: recognise likely contact numbers even when the
-    // configured UK-mobile regex is too strict for a partial number.
-    // Do not log or persist the matched number itself.
-    const contactNumberDetected = /(?<![\p{L}\p{N}])(?:\+44|0044|0)\s*[-(). ]*\d(?:[\d\s().-]*\d){7,12}(?!\d)/u.test(content);
+    // Detect potential phone numbers without logging them.
+    const contactNumberDetected =
+      /(?<![\p{L}\p{N}])(?:\+44|0044|0)\s*[-(). ]*\d(?:[\d\s().-]*\d){7,12}(?!\d)/u
+        .test(content);
 
     const hits = [];
 
     let rawScore = 0;
     let critical = false;
 
-    /* --------------------------------------------------------
-       Evaluate all rules
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Evaluate moderation rules
+    // --------------------------------------------------------
 
     for (const rule of rules) {
       let matched;
@@ -435,12 +446,15 @@ async function moderate(connection, reviewId) {
           content
         );
       } catch (error) {
-        console.error('Moderation rule evaluation failed', {
-          reviewId,
-          ruleCode: rule.rule_code,
-          patternType: rule.pattern_type,
-          error: error.message
-        });
+        console.error(
+          'Moderation rule evaluation failed',
+          {
+            reviewId,
+            ruleCode: rule.rule_code,
+            patternType: rule.pattern_type,
+            error: error.message
+          }
+        );
 
         throw error;
       }
@@ -456,25 +470,24 @@ async function moderate(connection, reviewId) {
       }
     }
 
-    /* --------------------------------------------------------
-       Calculate moderation result
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Calculate moderation score and decision
+    // --------------------------------------------------------
 
     const score = Math.min(rawScore, 100);
 
-    // Flag potential phone numbers even if no database rule matches.
-    // The original configured rules and scoring remain unchanged.
-    const flagged = contactNumberDetected || critical || score >= 25;
+    const flagged =
+      contactNumberDetected ||
+      critical ||
+      score >= 25;
 
     const status = flagged
       ? 'FLAGGED'
       : 'CLEAN';
 
-    /* --------------------------------------------------------
-       Clear any previous moderation events
-
-       Review remains locked during transaction.
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Clear previous moderation events
+    // --------------------------------------------------------
 
     await runQuery(
       connection,
@@ -486,9 +499,9 @@ async function moderate(connection, reviewId) {
       [reviewId]
     );
 
-    /* --------------------------------------------------------
-       Save privacy-safe moderation events
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Save privacy-safe moderation events
+    // --------------------------------------------------------
 
     for (const rule of hits) {
       await runQuery(
@@ -519,17 +532,28 @@ async function moderate(connection, reviewId) {
       );
     }
 
-    /* --------------------------------------------------------
-       Prepare moderation reason
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Prepare moderation reason
+    // --------------------------------------------------------
 
     const reason = hits.length
-      ? [...hits.map(rule => rule.rule_code), ...(contactNumberDetected ? ['PII_POSSIBLE_PHONE_NUMBER'] : [])].join(', ').slice(0, 500)
-      : (contactNumberDetected ? 'PII_POSSIBLE_PHONE_NUMBER' : 'No configured rule matches');
+      ? [
+          ...hits.map(rule => rule.rule_code),
+          ...(
+            contactNumberDetected
+              ? ['PII_POSSIBLE_PHONE_NUMBER']
+              : []
+          )
+        ].join(', ').slice(0, 500)
+      : (
+          contactNumberDetected
+            ? 'PII_POSSIBLE_PHONE_NUMBER'
+            : 'No configured rule matches'
+        );
 
-    /* --------------------------------------------------------
-       Update review status
-    -------------------------------------------------------- */
+    // --------------------------------------------------------
+    // Update review status in MySQL
+    // --------------------------------------------------------
 
     await runQuery(
       connection,
@@ -557,76 +581,135 @@ async function moderate(connection, reviewId) {
       reviewId,
       status,
       score,
-      matchedRuleCodes: hits.map(rule => rule.rule_code)
+      matchedRuleCodes: hits.map(
+        rule => rule.rule_code
+      )
     });
 
   } catch (error) {
     try {
       await connection.rollback();
     } catch (rollbackError) {
-      console.error('Moderation rollback failed', {
-        reviewId,
-        error: rollbackError.message
-      });
+      console.error(
+        'Moderation rollback failed',
+        {
+          reviewId,
+          error: rollbackError.message
+        }
+      );
     }
 
     throw error;
   }
 }
 
-/* ============================================================
-   AWS LAMBDA SQS HANDLER
-============================================================ */
+// ============================================================
+// VALIDATE SQS REVIEW ID
+// ============================================================
 
-exports.handler = async event => {
+function parseReviewId(rawReviewId) {
+  let reviewId;
+
+  if (typeof rawReviewId === 'number') {
+    reviewId = rawReviewId;
+  } else if (
+    typeof rawReviewId === 'string' &&
+    /^\d+$/.test(rawReviewId.trim())
+  ) {
+    reviewId = Number(rawReviewId.trim());
+  } else {
+    reviewId = NaN;
+  }
+
+  if (
+    !Number.isSafeInteger(reviewId) ||
+    reviewId < 1
+  ) {
+    throw new Error(
+      'Invalid reviewId in SQS message: expected a positive integer'
+    );
+  }
+
+  return reviewId;
+}
+
+// ============================================================
+// AWS LAMBDA SQS HANDLER
+// ============================================================
+
+exports.handler = async (event) => {
   const failures = [];
 
-  for (const record of event.Records || []) {
+  const records = event.Records || [];
+
+  console.log('Moderation worker invoked', {
+    recordCount: records.length
+  });
+
+  for (const record of records) {
     let connection;
 
     try {
+      // Parse the incoming SQS message.
       const payload = JSON.parse(record.body);
 
-      const reviewId = payload.reviewId;
-
-      if (!Number.isSafeInteger(reviewId) || reviewId < 1) {
-        throw new Error(
-          'Invalid reviewId in SQS message'
-        );
-      }
+      // Accept both numeric and string-based IDs.
+      const reviewId = parseReviewId(
+        payload?.reviewId
+      );
 
       console.log('Moderation started', {
         reviewId,
         messageId: record.messageId
       });
 
+      // Connect to the RDS MySQL database.
       connection = await connect();
 
+      // Execute rule-based moderation.
       await moderate(connection, reviewId);
+
+      console.log('Moderation message processed', {
+        reviewId,
+        messageId: record.messageId
+      });
 
     } catch (error) {
       console.error('Moderation worker failed', {
         messageId: record.messageId,
         code: error.code,
+        name: error.name,
         message: error.message
       });
 
+      // Report only failed records to SQS.
       failures.push({
         itemIdentifier: record.messageId
       });
 
     } finally {
+      // Close the database connection.
       if (connection) {
         try {
           await connection.end();
         } catch (error) {
-          console.error('Database connection close failed', {
-            message: error.message
-          });
+          console.error(
+            'Database connection close failed',
+            {
+              message: error.message
+            }
+          );
         }
       }
     }
   }
+
+  console.log('Moderation batch completed', {
+    totalRecords: records.length,
+    failedRecords: failures.length,
+    successfulRecords:
+      records.length - failures.length
+  });
 
   return {
     batchItemFailures: failures
