@@ -22,7 +22,8 @@ env:
 
   API_STAGE_NAME: poc
 
-  ALLOWED_ORIGIN: https://main.d5mcpi3shf0a8.amplifyapp.com
+  ALLOWED_ORIGIN: ${{ vars.ALLOWED_ORIGIN }}
+
 
 
 jobs:
